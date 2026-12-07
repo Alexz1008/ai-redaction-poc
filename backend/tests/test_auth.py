@@ -9,14 +9,17 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi import Depends, FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
-from app.auth import TokenVerifier, User, current_user
+from app.auth import TokenVerifier, User, current_user, get_token_verifier
 
 
-@pytest.fixture
-def credentials():
+@pytest.fixture(params=[
+    "https://login.microsoftonline.com",
+    "https://login.microsoftonline.us",
+])
+def credentials(request):
     tenant, audience, user = (str(uuid4()) for _ in range(3))
     private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    verifier = TokenVerifier(tenant, audience)
+    verifier = TokenVerifier(tenant, audience, request.param)
     verifier.keys = Mock()
     verifier.keys.get_signing_key_from_jwt.return_value = SimpleNamespace(
         key=private_key.public_key()
@@ -61,6 +64,59 @@ def test_invalid_signature_is_rejected(credentials):
     assert error.value.status_code == 401
 
 
+def test_tokens_from_the_other_identity_cloud_are_rejected(credentials):
+    verifier, private_key, claims = credentials
+    other_host = (
+        "https://login.microsoftonline.us"
+        if ".com/" in verifier.issuer
+        else "https://login.microsoftonline.com"
+    )
+    claims["iss"] = f"{other_host}/{claims['tid']}/v2.0"
+    with pytest.raises(HTTPException) as error:
+        verifier.verify(jwt.encode(claims, private_key, algorithm="RS256"))
+    assert error.value.status_code == 401
+
+
+@pytest.fixture
+def configured_verifier(monkeypatch):
+    get_token_verifier.cache_clear()
+    monkeypatch.setenv("ENTRA_TENANT_ID", str(uuid4()))
+    monkeypatch.setenv("ENTRA_API_CLIENT_ID", str(uuid4()))
+    monkeypatch.delenv("ENTRA_AUTHORITY_HOST", raising=False)
+    yield
+    get_token_verifier.cache_clear()
+
+
+def test_government_authority_configures_issuer_and_signing_keys(configured_verifier, monkeypatch):
+    monkeypatch.setenv("ENTRA_AUTHORITY_HOST", "https://login.microsoftonline.us/")
+    verifier = get_token_verifier()
+    assert verifier.issuer == f"https://login.microsoftonline.us/{verifier.tenant_id}/v2.0"
+    assert verifier.keys.uri == (
+        f"https://login.microsoftonline.us/{verifier.tenant_id}/discovery/v2.0/keys"
+    )
+
+
+def test_default_authority_remains_commercial(configured_verifier):
+    verifier = get_token_verifier()
+    assert verifier.issuer == f"https://login.microsoftonline.com/{verifier.tenant_id}/v2.0"
+
+
+@pytest.mark.parametrize("authority", [
+    "http://login.microsoftonline.us",
+    "https://untrusted.example",
+    "https://login.microsoftonline.us/untrusted",
+    "",
+])
+def test_invalid_authority_configuration_fails_explicitly(
+    configured_verifier, monkeypatch, authority, caplog
+):
+    monkeypatch.setenv("ENTRA_AUTHORITY_HOST", authority)
+    with pytest.raises(HTTPException) as error:
+        get_token_verifier()
+    assert error.value.status_code == 503
+    assert "ENTRA_AUTHORITY_HOST" in caplog.text
+
+
 @pytest.fixture
 def local_auth_app(monkeypatch):
     monkeypatch.delenv("DEV_AUTH_BYPASS", raising=False)
@@ -77,6 +133,15 @@ def local_auth_app(monkeypatch):
 def test_local_bypass_is_disabled_by_default(local_auth_app):
     client = TestClient(local_auth_app, client=("127.0.0.1", 1234))
     assert client.get("/user").status_code == 401
+
+
+def test_easy_auth_identity_headers_do_not_replace_a_verified_api_token(local_auth_app):
+    client = TestClient(local_auth_app)
+    response = client.get("/user", headers={
+        "X-MS-CLIENT-PRINCIPAL-ID": str(uuid4()),
+        "X-MS-CLIENT-PRINCIPAL-NAME": "untrusted",
+    })
+    assert response.status_code == 401
 
 
 @pytest.mark.parametrize("peer,base_url,origin", [

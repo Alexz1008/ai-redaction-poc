@@ -2,23 +2,18 @@ import { HttpHeaders, provideHttpClient } from '@angular/common/http';
 import { HttpTestingController, provideHttpClientTesting } from '@angular/common/http/testing';
 import { signal } from '@angular/core';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
-import { AccountInfo } from '@azure/msal-browser';
 import { ApiConfig } from './api-config';
 import { App } from './app';
-import { Auth } from './auth';
+import { Auth, AuthAccount } from './auth';
 
 describe('PDF redaction workflow', () => {
   let http: HttpTestingController;
   let fixture: ComponentFixture<App>;
-  const account: AccountInfo = {
-    homeAccountId: 'home',
-    localAccountId: 'user',
-    tenantId: 'tenant',
-    environment: 'login.microsoftonline.com',
+  const account: AuthAccount = {
     username: 'test@example.com',
   };
   const auth = {
-    account: signal<AccountInfo | null>(account),
+    account: signal<AuthAccount | null>(account),
     configured: signal(true),
     devBypass: signal(false),
     headers: vi.fn(async () => new HttpHeaders({ Authorization: 'Bearer access-token' })),

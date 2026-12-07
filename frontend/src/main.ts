@@ -6,6 +6,8 @@ bootstrapApplication(App, appConfig).catch((err: unknown) => {
   console.error('Application startup failed.', err);
   const root = document.querySelector('app-root');
   if (root) {
-    root.textContent = 'Application startup failed. Check config.json and the browser console.';
+    root.textContent =
+      'Application startup failed. ' +
+      (err instanceof Error ? err.message : 'Check config.json and the browser console.');
   }
 });

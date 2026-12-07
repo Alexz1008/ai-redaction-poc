@@ -31,12 +31,23 @@ class User:
 
 
 class TokenVerifier:
-    def __init__(self, tenant_id: str, audience: str):
+    def __init__(
+        self,
+        tenant_id: str,
+        audience: str,
+        authority_host: str = "https://login.microsoftonline.com",
+    ):
         self.tenant_id = str(UUID(tenant_id))
         self.audience = str(UUID(audience))
-        self.issuer = f"https://login.microsoftonline.com/{self.tenant_id}/v2.0"
+        authority_host = authority_host.rstrip("/")
+        if authority_host not in {
+            "https://login.microsoftonline.com",
+            "https://login.microsoftonline.us",
+        }:
+            raise ValueError("ENTRA_AUTHORITY_HOST must be a supported Entra HTTPS authority.")
+        self.issuer = f"{authority_host}/{self.tenant_id}/v2.0"
         self.keys = PyJWKClient(
-            f"https://login.microsoftonline.com/{self.tenant_id}/discovery/v2.0/keys",
+            f"{authority_host}/{self.tenant_id}/discovery/v2.0/keys",
             timeout=10,
         )
 
@@ -75,10 +86,15 @@ class TokenVerifier:
 def get_token_verifier() -> TokenVerifier:
     tenant = os.environ.get("ENTRA_TENANT_ID", "")
     audience = os.environ.get("ENTRA_API_CLIENT_ID", "")
+    authority_host = os.environ.get("ENTRA_AUTHORITY_HOST", "https://login.microsoftonline.com")
     try:
-        return TokenVerifier(tenant, audience)
+        return TokenVerifier(tenant, audience, authority_host)
     except ValueError:
-        logger.error("ENTRA_TENANT_ID and ENTRA_API_CLIENT_ID must be configured as UUIDs.")
+        logger.error(
+            "ENTRA_TENANT_ID and ENTRA_API_CLIENT_ID must be UUIDs, and "
+            "ENTRA_AUTHORITY_HOST must be https://login.microsoftonline.com or "
+            "https://login.microsoftonline.us."
+        )
         raise HTTPException(503, "Backend sign-in settings are not configured.") from None
 
 

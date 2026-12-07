@@ -8,8 +8,22 @@ and runtime API configuration.
 - `npm test -- --watch=false`: headless unit tests.
 - `npm run build`: production assets in `dist/frontend/browser`.
 
-`public/config.json` uses `/api` locally. Populate `auth.tenantId`, `auth.clientId`
-(the SPA registration), and `auth.apiScope` as described in the root README.
-Set `apiBaseUrl` to `https://<backend-host>/api` for a separate deployment.
-This configuration is public and must never contain secrets. API access tokens
-come from Microsoft Entra using MSAL; no Azure service keys are sent to the browser.
+Set `apiBaseUrl` in `public/config.json` to `https://<backend-host>/api` for a
+separate deployment, or `/api` when a proxy routes that path to the backend.
+This configuration is public and must never contain secrets.
+
+Sign-in uses **frontend App Service Easy Auth**, not MSAL. Configure a **Web**
+registration with `https://<frontend-host>/.auth/login/aad/callback`, a server-side
+client credential, the token store, and the backend's delegated `access_as_user`
+scope plus `offline_access` in the provider's login parameters. See the root README
+for the complete portal configuration and Government Entra authority settings.
+
+The app reads the same-origin `/.auth/me` session, keeps its API access token only
+in memory, refreshes it with `/.auth/refresh`, and sends it as a bearer token to the
+backend. Neither ID tokens nor frontend cookies replace backend API authorization.
+Do not cache `/.auth/*`. After changing scopes, sign out and sign in again.
+
+`npm start` alone cannot emulate Easy Auth. For loopback-only local development,
+follow the root README's bypass instructions and use `npm run start:local`.
+For a Linux Node.js App Service serving the built assets, use the startup command
+`pm2 serve /home/site/wwwroot --no-daemon --spa`.

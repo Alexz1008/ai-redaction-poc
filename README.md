@@ -3,7 +3,7 @@
 Two independent projects:
 
 - `frontend`: Angular generated with the official CLI, routing, SCSS, runtime API
-  configuration, Microsoft Entra sign-in, and PDF upload/status/download.
+  configuration, App Service Easy Auth sign-in, and PDF upload/status/download.
 - `backend`: FastAPI with Uvicorn, token validation, Azure Foundry agent-based PDF
   redaction, and private Azure Blob Storage. The Azure Language implementation is
   retained as an explicit rollback option.
@@ -262,36 +262,105 @@ retention on both containers before real use. Soft delete/versioning can retain
 deleted data according to the storage account's policies.
 Do not enable request-body or verbose Azure SDK logging for sensitive documents.
 
-### Microsoft Entra registrations
+### Microsoft Entra and frontend App Service Easy Auth
 
 1. Create a single-tenant **API** app registration. Under **Expose an API**, set its
    Application ID URI to `api://<api-client-id>` and expose a delegated scope named
    `access_as_user`. In the app manifest, set `api.requestedAccessTokenVersion` to `2`.
-2. Create a separate single-tenant **SPA** registration. Under **Authentication**,
-   add **Single-page application** redirect URIs `http://localhost:4200` and your
-   production frontend origin (HTTPS). No SPA client secret is needed.
-3. In the SPA's **API permissions**, add the API's delegated `access_as_user`
-   permission and grant the consent required by your tenant.
-4. Edit `frontend/public/config.json` before building (or the deployed `config.json`):
+2. Create a separate single-tenant **Web** registration for the frontend's
+   App Service Authentication, not a browser SPA registration. Under
+   **Authentication**, add a **Web** redirect URI:
+   `https://<frontend-host>/.auth/login/aad/callback`. Use the actual frontend
+   hostname, including `.azurewebsites.us` or any generated suffix when applicable.
+   The frontend root is no longer the OAuth callback.
+3. In the frontend registration's **API permissions**, add the API's delegated
+   `access_as_user` permission and grant the consent required by your tenant.
+4. On the **frontend App Service**, open **Settings > Authentication** and configure
+   the Microsoft identity provider with the frontend Web registration. Configure
+   its client secret in App Service (or a supported server-side client assertion);
+   never put a credential in the ZIP or browser configuration. Configure the
+   tenant-specific v2 issuer:
+   - Commercial Entra: `https://login.microsoftonline.com/<tenant-id>/v2.0`
+   - Azure Government Entra: `https://login.microsoftonline.us/<tenant-id>/v2.0`
+
+   Select the authority for the **identity tenant**, not just the hosting region.
+   Require HTTPS and enable the **token store**. You can require authentication
+   and redirect unauthenticated page visits to Microsoft. If unauthenticated
+   visits are allowed, the UI presents a sign-in button instead.
+5. In the frontend App Service's `authsettingsV2`, configure
+   `identityProviders.azureActiveDirectory.login.loginParameters` to request:
+
+   ```json
+   [
+     "scope=openid profile email offline_access api://<api-client-id>/access_as_user"
+   ]
+   ```
+
+   Preserve the other authentication settings when updating this property through
+   Azure Resource Explorer or the management API. The API permission grant alone
+   does not request the token: this login parameter is also required. Do not
+   request Microsoft Graph scopes in the same login request; the access token
+   must target the redaction API. `offline_access` allows token refresh. A
+   server-side client credential is required to obtain provider access tokens;
+   enabling implicit ID tokens alone is not a substitute.
+6. On the **backend App Service**, configure:
+   - `ENTRA_TENANT_ID=<tenant-id>`
+   - `ENTRA_API_CLIENT_ID=<api-client-id>` (the API registration's GUID, not the
+     frontend registration or the `api://` scope URI)
+   - `ENTRA_AUTHORITY_HOST=https://login.microsoftonline.com`, or
+     `https://login.microsoftonline.us` for a Government Entra tenant
+   - `CORS_ALLOWED_ORIGINS=https://<frontend-host>` (comma-separated for multiple origins)
+
+   Backend App Service Authentication is not required: FastAPI validates the
+   bearer token itself. If you also enable backend App Service Authentication,
+   configure its allowed audience for the API, use the same tenant/identity cloud,
+   and return **401**, not interactive login redirects, for unauthenticated API
+   calls. Ensure any platform CORS policy also permits the frontend and the
+   `Authorization` header. Never enable `DEV_AUTH_BYPASS` on either deployed app.
+7. Edit `frontend/public/config.json` before building (or the deployed `config.json`):
 
 ```json
 {
-  "apiBaseUrl": "/api",
-  "auth": {
-    "tenantId": "<tenant-id>",
-    "clientId": "<spa-client-id>",
-    "apiScope": "api://<api-client-id>/access_as_user"
-  }
+  "apiBaseUrl": "https://<backend-host>/api"
 }
 ```
 
-For separate hosting, replace `/api` with `https://<backend-host>/api`. The frontend
-uses MSAL authorization-code/PKCE sign-in; API calls use delegated **access tokens**,
-not ID tokens. The backend validates signature, issuer, audience, tenant, expiry,
-and scope. Records are isolated by the validated tenant and user object ID, not
-by any uploader/owner field supplied by the browser. Other users receive 404 even
-if they know a document ID. Downloads are proxied through the authenticated API;
-there is no original-file download endpoint.
+Use `/api` only when your host actually routes that path to the backend.
+The old browser `auth.tenantId`, `auth.clientId` and `auth.apiScope` properties are
+no longer used; authentication settings now live in App Service.
+
+The browser uses same-origin `/.auth/login/aad`, `/.auth/logout` and `/.auth/me`.
+It keeps the API **access token**, never the ID token, only in memory and sends it
+as a bearer token to the separate backend. The frontend App Service cookie is
+not sent to or trusted by the backend. Tokens nearing expiry are refreshed through
+`/.auth/refresh` and reread from the token store; rejected refreshes require sign-in.
+Do not cache `/.auth/*` or log/copy the contents of `/.auth/me`: its response
+contains credentials. Keep secrets in App Service settings/Key Vault.
+
+After changing login scopes or the provider credential, sign out and sign in
+again to replace any old session. Missing access tokens cause an explicit setup
+error. If the API returns 401, verify the token targets the API registration and
+the configured v2 issuer; 403 can indicate a missing `access_as_user` scope.
+
+The backend validates signature, issuer, audience, tenant, expiry, and scope.
+Records remain isolated by the validated tenant and user object ID, not by any
+uploader/owner field or unverified `X-MS-CLIENT-PRINCIPAL-*` header supplied by a
+caller. Other users receive 404 even if they know a document ID. Downloads are
+proxied through the authenticated API; there is no original-file download endpoint.
+Entra authority selection does not reconfigure Azure Storage, Foundry, or Language
+endpoints/credentials for a different cloud.
+
+For static frontend hosting on a Linux Node.js App Service, deploy the contents of
+`frontend/dist/frontend/browser` with `index.html` at the archive root and use:
+
+```text
+pm2 serve /home/site/wwwroot --no-daemon --spa
+```
+
+Rebuild and redeploy both apps after this migration. Validate in the deployed
+environment: sign in, upload a synthetic PDF, poll and download, sign out, then
+confirm a second user cannot access the first user's document. App Service must
+intercept `/.auth/*` before the static host's SPA fallback.
 
 ## Prerequisites
 
@@ -347,14 +416,14 @@ In another terminal, with Node 24 on its process PATH:
 ```powershell
 Set-Location frontend
 npm ci
-npm start
 ```
 
-Open `http://localhost:4200`. The development server proxies `/api/*` to
-`http://127.0.0.1:8000`.
+The development server proxies `/api/*` to `http://127.0.0.1:8000`.
+Angular's development server does not implement App Service's `/.auth/*` endpoints.
+For local development, use the explicit loopback-only bypass below. Test real
+sign-in on an Easy Auth-enabled deployment.
 
-Populate the Entra fields in `frontend/public/config.json` as shown above. Until
-configured, the UI shows a setup message and does not permit uploads. Keep the
+Set `apiBaseUrl` in `frontend/public/config.json` as shown above. Keep the
 tab open during processing; this starter has no document history UI. Refreshing
 the page loses the current document selection. Existing Azure jobs continue, but
 submitting later parts, merging, and cleanup require further status requests.
@@ -392,7 +461,8 @@ your Azure CLI identity and appropriate roles.
 
 Both `backend/.env` and `frontend/.local/` are Git-ignored. Do not force-add or deploy
 these local files. To restore normal authentication, set `DEV_AUTH_BYPASS=false`
-(or remove it), restart the backend, and restart the frontend with `npm start`.
+(or remove it), restart the backend, and use the normal production frontend build
+on an Easy Auth-enabled host. `ng serve` alone cannot provide real authentication.
 
 ## Tests and build
 

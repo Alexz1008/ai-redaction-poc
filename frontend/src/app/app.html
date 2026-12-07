@@ -4,7 +4,7 @@
   <p>Upload a PDF, redact personal information with Azure AI, and download the result.</p>
 
   @if (!auth.configured()) {
-    <p role="status">Configure Entra sign-in in the frontend's config.json to get started.</p>
+    <p role="status">Loading the App Service authentication session...</p>
   } @else if (!auth.account() && !auth.devBypass()) {
     <button type="button" (click)="signIn()">Sign in with Microsoft</button>
   } @else {

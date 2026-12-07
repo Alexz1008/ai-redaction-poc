@@ -1,104 +1,174 @@
+import { provideHttpClient } from '@angular/common/http';
+import { HttpTestingController, provideHttpClientTesting } from '@angular/common/http/testing';
 import { TestBed } from '@angular/core/testing';
-import {
-  AccountInfo,
-  AuthenticationResult,
-  InteractionRequiredAuthError,
-  PublicClientApplication,
-} from '@azure/msal-browser';
 import { ApiConfig } from './api-config';
 import { Auth } from './auth';
 
-describe('Entra authentication', () => {
-  const account: AccountInfo = {
-    homeAccountId: 'home',
-    localAccountId: 'user',
-    tenantId: 'tenant',
-    environment: 'login.microsoftonline.com',
-    username: 'test@example.com',
-  };
+describe('App Service authentication', () => {
   let auth: Auth;
+  let http: HttpTestingController;
+  let navigate: ReturnType<typeof vi.fn>;
+
+  function provider(overrides: Record<string, unknown> = {}) {
+    return {
+      provider_name: 'aad',
+      user_id: 'test@example.com',
+      access_token: 'backend-access-token',
+      id_token: 'not-an-api-token',
+      expires_on: new Date(Date.now() + 3600_000).toISOString(),
+      ...overrides,
+    };
+  }
+
+  async function initialize(response: object = [provider()]): Promise<void> {
+    const initialized = auth.initialize();
+    const request = http.expectOne('/.auth/me');
+    expect(request.request.method).toBe('GET');
+    request.flush(response);
+    await initialized;
+  }
 
   beforeEach(() => {
-    vi.spyOn(PublicClientApplication.prototype, 'initialize').mockResolvedValue(undefined);
-    vi.spyOn(PublicClientApplication.prototype, 'handleRedirectPromise').mockResolvedValue(null);
-    vi.spyOn(PublicClientApplication.prototype, 'getAllAccounts').mockReturnValue([account]);
-    vi.spyOn(PublicClientApplication.prototype, 'setActiveAccount').mockImplementation(() => {});
+    vi.useFakeTimers();
+    navigate = vi.fn();
+    vi.stubGlobal('location', { origin: 'https://frontend.example', assign: navigate });
     TestBed.configureTestingModule({
-      providers: [
-        {
-          provide: ApiConfig,
-          useValue: {
-            auth: {
-              tenantId: 'tenant',
-              clientId: 'spa',
-              apiScope: 'api://api/access_as_user',
-            },
-          },
-        },
-      ],
+      providers: [provideHttpClient(), provideHttpClientTesting()],
     });
     auth = TestBed.inject(Auth);
+    http = TestBed.inject(HttpTestingController);
   });
 
-  afterEach(() => vi.restoreAllMocks());
-
-  it('uses the delegated access token rather than an ID token for API calls', async () => {
-    const result: AuthenticationResult = {
-      authority: 'https://login.microsoftonline.com/tenant',
-      uniqueId: 'user',
-      tenantId: 'tenant',
-      scopes: ['api://api/access_as_user'],
-      account,
-      idToken: 'id-token',
-      idTokenClaims: {},
-      accessToken: 'api-token',
-      fromCache: true,
-      expiresOn: new Date(Date.now() + 3600_000),
-      tokenType: 'Bearer',
-      correlationId: 'correlation',
-    };
-    const silent = vi
-      .spyOn(PublicClientApplication.prototype, 'acquireTokenSilent')
-      .mockResolvedValue(result);
-    await auth.initialize();
-    expect(auth.account()?.localAccountId).toBe('user');
-    const headers = await auth.headers();
-    expect(headers.get('Authorization')).toBe('Bearer api-token');
-    expect(silent).toHaveBeenCalledWith({
-      scopes: ['api://api/access_as_user'],
-      account,
-    });
+  afterEach(() => {
+    http.verify();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
   });
 
-  it('requests a new sign-in when Entra requires interaction', async () => {
-    vi.spyOn(PublicClientApplication.prototype, 'acquireTokenSilent').mockRejectedValue(
-      new InteractionRequiredAuthError('login_required'),
+  it('uses the Easy Auth access token, never the ID token, for API calls', async () => {
+    await initialize();
+    expect(auth.configured()).toBe(true);
+    expect(auth.account()?.username).toBe('test@example.com');
+    expect((await auth.headers()).get('Authorization')).toBe('Bearer backend-access-token');
+    expect((await auth.headers()).get('Authorization')).toBe('Bearer backend-access-token');
+    http.expectNone('/.auth/me');
+    expect(sessionStorage.length).toBe(0);
+    expect(localStorage.length).toBe(0);
+  });
+
+  it('offers sign-in for an empty session and rejects API access', async () => {
+    await initialize([]);
+    expect(auth.configured()).toBe(true);
+    expect(auth.account()).toBeNull();
+    await expect(auth.headers()).rejects.toThrow('Sign in before uploading');
+  });
+
+  it('treats a 401 from the session endpoint as signed out', async () => {
+    const initialized = auth.initialize();
+    http.expectOne('/.auth/me').flush(null, { status: 401, statusText: 'Unauthorized' });
+    await initialized;
+    expect(auth.configured()).toBe(true);
+    expect(auth.account()).toBeNull();
+  });
+
+  it('uses same-origin Easy Auth endpoints for sign-in and sign-out', async () => {
+    await initialize();
+    await auth.signIn();
+    expect(navigate).toHaveBeenLastCalledWith(
+      'https://frontend.example/.auth/login/aad?post_login_redirect_uri=https%3A%2F%2Ffrontend.example',
     );
-    const redirect = vi
-      .spyOn(PublicClientApplication.prototype, 'acquireTokenRedirect')
-      .mockResolvedValue(undefined);
-    await auth.initialize();
-    await expect(auth.headers()).rejects.toThrow('Sign-in needs to be renewed');
-    expect(redirect).toHaveBeenCalledOnce();
+    await auth.signOut();
+    expect(navigate).toHaveBeenLastCalledWith(
+      'https://frontend.example/.auth/logout?post_logout_redirect_uri=https%3A%2F%2Ffrontend.example',
+    );
+    expect(auth.account()).toBeNull();
+    await expect(auth.headers()).rejects.toThrow('Sign in before uploading');
   });
 
-  it('skips MSAL and sends no bearer token when local development bypass is enabled', async () => {
+  it('refreshes expiring tokens once for concurrent API calls and rereads the token store', async () => {
+    await initialize([provider({ expires_on: new Date(Date.now() + 30_000).toISOString() })]);
+    const first = auth.headers();
+    const second = auth.headers();
+    const refresh = http.expectOne('/.auth/refresh');
+    expect(refresh.request.method).toBe('GET');
+    refresh.flush('');
+    await Promise.resolve();
+    http.expectOne('/.auth/me').flush([provider({ access_token: 'refreshed-api-token' })]);
+    const headers = await Promise.all([first, second]);
+    for (const result of headers) {
+      expect(result.get('Authorization')).toBe('Bearer refreshed-api-token');
+    }
+  });
+
+  it.each([401, 403])('clears the session when token refresh is rejected (%s)', async (status) => {
+    await initialize([provider({ expires_on: new Date(Date.now() - 1000).toISOString() })]);
+    const rejected = expect(auth.headers()).rejects.toThrow('Sign-in needs to be renewed');
+    http.expectOne('/.auth/refresh').flush(null, { status, statusText: 'Unauthorized' });
+    await rejected;
+    expect(auth.account()).toBeNull();
+    http.expectNone('/.auth/me');
+  });
+
+  it('does not send an expired token even if the refresh endpoint returns success', async () => {
+    const expired = provider({ expires_on: new Date(Date.now() - 1000).toISOString() });
+    await initialize([expired]);
+    const rejected = expect(auth.headers()).rejects.toThrow('Sign-in needs to be renewed');
+    http.expectOne('/.auth/refresh').flush('');
+    await Promise.resolve();
+    http.expectOne('/.auth/me').flush([expired]);
+    await rejected;
+  });
+
+  it.each([
+    [{ access_token: undefined }, 'token store'],
+    [{ access_token: '' }, 'token store'],
+    [{ expires_on: undefined }, 'token expiration'],
+    [{ expires_on: 'invalid' }, 'token expiration'],
+    [{ provider_name: 'other' }, 'Microsoft user session'],
+  ])('fails explicitly for unusable Easy Auth sessions (%j)', async (overrides, message) => {
+    const initialized = auth.initialize();
+    const rejected = expect(initialized).rejects.toThrow(message);
+    http.expectOne('/.auth/me').flush([provider(overrides)]);
+    await rejected;
+    expect(auth.account()).toBeNull();
+  });
+
+  it('reports disabled Easy Auth instead of accepting an SPA fallback page as a session', async () => {
+    const initialized = auth.initialize();
+    const rejected = expect(initialized).rejects.toThrow('Easy Auth is unavailable');
+    http.expectOne('/.auth/me').flush('<html>SPA fallback</html>');
+    await rejected;
+  });
+
+  it('propagates session download failures instead of treating them as signed out', async () => {
+    const initialized = auth.initialize();
+    const rejected = expect(initialized).rejects.toMatchObject({ status: 503 });
+    http.expectOne('/.auth/me').flush(null, { status: 503, statusText: 'Service Unavailable' });
+    await rejected;
+    expect(auth.configured()).toBe(false);
+  });
+
+  it('surfaces transient refresh failures and permits a later retry', async () => {
+    await initialize([provider({ expires_on: new Date(Date.now() + 30_000).toISOString() })]);
+    const rejected = expect(auth.headers()).rejects.toMatchObject({ status: 503 });
+    http
+      .expectOne('/.auth/refresh')
+      .flush(null, { status: 503, statusText: 'Service Unavailable' });
+    await rejected;
+    const retried = auth.headers();
+    http.expectOne('/.auth/refresh').flush('');
+    await Promise.resolve();
+    http.expectOne('/.auth/me').flush([provider()]);
+    expect((await retried).get('Authorization')).toBe('Bearer backend-access-token');
+  });
+
+  it('skips Easy Auth and sends no bearer token for explicit local development bypass', async () => {
     TestBed.inject(ApiConfig).devAuthBypass = true;
     await auth.initialize();
     expect(auth.configured()).toBe(true);
     expect(auth.devBypass()).toBe(true);
     expect(auth.account()).toBeNull();
-    expect(PublicClientApplication.prototype.initialize).not.toHaveBeenCalled();
     expect((await auth.headers()).has('Authorization')).toBe(false);
-  });
-
-  it('does not silently hide token acquisition failures', async () => {
-    vi.spyOn(PublicClientApplication.prototype, 'acquireTokenSilent').mockRejectedValue(
-      new Error('Token acquisition failed'),
-    );
-    const redirect = vi.spyOn(PublicClientApplication.prototype, 'acquireTokenRedirect');
-    await auth.initialize();
-    await expect(auth.headers()).rejects.toThrow('Token acquisition failed');
-    expect(redirect).not.toHaveBeenCalled();
+    http.expectNone('/.auth/me');
   });
 });
