@@ -166,6 +166,40 @@ def submit(workflow, pdf=PDF):
     return document_id
 
 
+def test_easy_auth_identity_enforces_document_ownership(workflow, monkeypatch):
+    monkeypatch.setenv("DEV_AUTH_BYPASS", "false")
+    monkeypatch.setenv("WEBSITE_SITE_NAME", "test-backend")
+    app.dependency_overrides.pop(current_user)
+
+    def sign_in(user):
+        principal = {
+            "auth_typ": "aad",
+            "claims": [
+                {"typ": "tid", "val": user.tenant_id},
+                {"typ": "oid", "val": user.object_id},
+                {"typ": "scp", "val": "access_as_user"},
+            ],
+        }
+        workflow.client.headers["X-MS-CLIENT-PRINCIPAL"] = base64.b64encode(
+            json.dumps(principal).encode()
+        ).decode()
+
+    sign_in(USER)
+    document_id = submit(workflow)
+    assert ("originals", f"{USER.storage_prefix}/{document_id}/document.pdf") in workflow.blobs
+    workflow.state["status"] = "succeeded"
+    assert workflow.client.get(f"/api/documents/{document_id}").json()["status"] == "succeeded"
+    assert workflow.client.get(f"/api/documents/{document_id}/download").status_code == 200
+
+    for other_user in [
+        replace(USER, object_id=str(uuid4())),
+        replace(USER, tenant_id=str(uuid4())),
+    ]:
+        sign_in(other_user)
+        assert workflow.client.get(f"/api/documents/{document_id}").status_code == 404
+        assert workflow.client.get(f"/api/documents/{document_id}/download").status_code == 404
+
+
 def test_upload_redact_store_and_download(workflow):
     document_id = submit(workflow)
     prefix = f"{USER.storage_prefix}/{document_id}"

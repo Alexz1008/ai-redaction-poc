@@ -21,6 +21,10 @@ for the complete portal configuration and Government Entra authority settings.
 The app reads the same-origin `/.auth/me` session, keeps its API access token only
 in memory, refreshes it with `/.auth/refresh`, and sends it as a bearer token to the
 backend. Neither ID tokens nor frontend cookies replace backend API authorization.
+The backend App Service must also enable Easy Auth with the API registration,
+the tenant-specific issuer, the API client ID as its allowed audience, and
+unauthenticated requests set to return 401. Easy Auth validates tokens; the API
+uses its injected identity to enforce delegated permission and document ownership.
 Do not cache `/.auth/*`. After changing scopes, sign out and sign in again.
 
 `npm start` alone cannot emulate Easy Auth. For loopback-only local development,

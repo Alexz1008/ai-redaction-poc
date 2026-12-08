@@ -4,7 +4,7 @@ Two independent projects:
 
 - `frontend`: Angular generated with the official CLI, routing, SCSS, runtime API
   configuration, App Service Easy Auth sign-in, and PDF upload/status/download.
-- `backend`: FastAPI with Uvicorn, token validation, Azure Foundry agent-based PDF
+- `backend`: FastAPI with Uvicorn, Easy Auth identity-based authorization, Azure Foundry agent-based PDF
   redaction, and private Azure Blob Storage. The Azure Language implementation is
   retained as an explicit rollback option.
 
@@ -15,7 +15,8 @@ execution containers and response records are temporary.
 ## Workflow
 
 1. The user signs in with Microsoft Entra and uploads a PDF (English, up to 10 MB).
-2. The backend validates the access token, stores the original and an owner-scoped
+2. Backend App Service Easy Auth validates the access token. The API checks its
+   delegated permission, stores the original and an owner-scoped
    job record in private Blob Storage, and returns HTTP 202 without waiting for the model.
 3. Background processing uploads the original through Foundry's project Files API
    with `purpose=assistants`. It supplies that file ID as the `analysis_file_id`
@@ -217,8 +218,6 @@ Set these in the backend App Service's **Settings > Environment variables / App 
 
 | Setting | Value |
 | --- | --- |
-| `ENTRA_TENANT_ID` | Directory tenant ID |
-| `ENTRA_API_CLIENT_ID` | Backend/API registration's Application (client) ID |
 | `REDACTION_PROVIDER` | `foundry` (default), or `language` for explicit rollback |
 | `AZURE_FOUNDRY_PROJECT_ENDPOINT` | Foundry project HTTPS endpoint ending in `/api/projects/<project>` |
 | `AZURE_FOUNDRY_AGENT_NAME` | Customer's existing agent name; defaults to `sac-redaction` |
@@ -262,7 +261,13 @@ retention on both containers before real use. Soft delete/versioning can retain
 deleted data according to the storage account's policies.
 Do not enable request-body or verbose Azure SDK logging for sensitive documents.
 
-### Microsoft Entra and frontend App Service Easy Auth
+### Microsoft Entra and App Service Easy Auth on both apps
+
+Easy Auth handles sign-in and token validation; neither app implements an OAuth
+flow or JWT signature verification. Because the frontend and API are separate
+App Services, the frontend still forwards an API access token. The backend uses
+Easy Auth's trusted identity claims for delegated permission and document-owner
+checks. These authorization checks remain application responsibilities.
 
 1. Create a single-tenant **API** app registration. Under **Expose an API**, set its
    Application ID URI to `api://<api-client-id>` and expose a delegated scope named
@@ -303,20 +308,38 @@ Do not enable request-body or verbose Azure SDK logging for sensitive documents.
    must target the redaction API. `offline_access` allows token refresh. A
    server-side client credential is required to obtain provider access tokens;
    enabling implicit ID tokens alone is not a substitute.
-6. On the **backend App Service**, configure:
-   - `ENTRA_TENANT_ID=<tenant-id>`
-   - `ENTRA_API_CLIENT_ID=<api-client-id>` (the API registration's GUID, not the
-     frontend registration or the `api://` scope URI)
-   - `ENTRA_AUTHORITY_HOST=https://login.microsoftonline.com`, or
-     `https://login.microsoftonline.us` for a Government Entra tenant
-   - `CORS_ALLOWED_ORIGINS=https://<frontend-host>` (comma-separated for multiple origins)
+6. On the **backend App Service**, enable **Settings > Authentication** with the
+   Microsoft provider and the **existing API registration**, not the frontend
+   registration. This is mandatory; the API no longer validates JWTs itself.
+   Configure the backend's `authsettingsV2`:
+   - `platform.enabled`: `true`.
+   - `globalValidation.requireAuthentication`: `true`.
+   - `globalValidation.unauthenticatedClientAction`: `Return401`, not an
+     interactive login redirect.
+   - `identityProviders.azureActiveDirectory.enabled`: `true`.
+   - `identityProviders.azureActiveDirectory.registration.clientId`:
+     `<api-client-id>` (the API registration's GUID).
+   - `identityProviders.azureActiveDirectory.registration.openIdIssuer`: the
+     same tenant-specific v2 issuer and identity cloud used above.
+   - `identityProviders.azureActiveDirectory.validation.allowedAudiences`:
+     `["<api-client-id>"]`, matching the audience of the API's v2 access tokens.
+   - Require HTTPS. Do not exclude document endpoints from authentication.
 
-   Backend App Service Authentication is not required: FastAPI validates the
-   bearer token itself. If you also enable backend App Service Authentication,
-   configure its allowed audience for the API, use the same tenant/identity cloud,
-   and return **401**, not interactive login redirects, for unauthenticated API
-   calls. Ensure any platform CORS policy also permits the frontend and the
-   `Authorization` header. Never enable `DEV_AUTH_BYPASS` on either deployed app.
+   Set the backend app setting `CORS_ALLOWED_ORIGINS=https://<frontend-host>`
+   (comma-separated for multiple origins). If App Service platform CORS is
+   configured, it must also permit that origin and the `Authorization` header,
+   including unauthenticated OPTIONS preflight requests.
+
+   Easy Auth strips caller-supplied identity headers and injects its authenticated
+   `X-MS-CLIENT-PRINCIPAL`. The API trusts this platform boundary, not the browser.
+   Never expose the backend worker port directly or place it behind a proxy that
+   permits callers to inject these headers. `WEBSITE_SITE_NAME` is supplied by
+   Azure; do not set it locally to simulate authentication. Never enable
+   `DEV_AUTH_BYPASS` on either deployed app.
+
+   The former backend `ENTRA_TENANT_ID`, `ENTRA_API_CLIENT_ID`, and
+   `ENTRA_AUTHORITY_HOST` app settings are no longer used. Configure the tenant,
+   API client ID, and issuer in App Service Authentication instead.
 7. Edit `frontend/public/config.json` before building (or the deployed `config.json`):
 
 ```json
@@ -342,10 +365,12 @@ again to replace any old session. Missing access tokens cause an explicit setup
 error. If the API returns 401, verify the token targets the API registration and
 the configured v2 issuer; 403 can indicate a missing `access_as_user` scope.
 
-The backend validates signature, issuer, audience, tenant, expiry, and scope.
-Records remain isolated by the validated tenant and user object ID, not by any
-uploader/owner field or unverified `X-MS-CLIENT-PRINCIPAL-*` header supplied by a
-caller. Other users receive 404 even if they know a document ID. Downloads are
+Backend Easy Auth validates the token's signature, issuer, audience, and expiry.
+The API requires the `access_as_user` delegated scope and valid tenant/user object
+IDs from its Microsoft principal, accepting both raw and mapped Entra claim names.
+Records retain the same tenant/user-based storage prefixes, so existing documents
+remain accessible to their owners. No uploader/owner field or browser-supplied
+identity header is trusted. Other users receive 404 even if they know a document ID. Downloads are
 proxied through the authenticated API; there is no original-file download endpoint.
 Entra authority selection does not reconfigure Azure Storage, Foundry, or Language
 endpoints/credentials for a different cloud.
@@ -405,9 +430,14 @@ command, with `backend` as the deployed application root, is:
 python -m uvicorn app.main:app --host 0.0.0.0 --port 8000
 ```
 
-`GET /api/health` is public and reports process health, not Azure connectivity.
-All document endpoints require a bearer access token. Swagger `/docs` supports the
-**Authorize** button for an API access token.
+`GET /api/health` requires no identity in application code and reports process
+health, not Azure connectivity. If Azure health probes need anonymous access,
+add only `/api/health` to Easy Auth's `globalValidation.excludedPaths`.
+All document endpoints require an Easy Auth-authenticated identity and delegated
+API permission. The separate frontend sends a bearer access token; Easy Auth
+validates it before forwarding the request. Swagger `/docs` retains the
+**Authorize** button for an API access token, but Easy Auth also protects access to
+the docs page unless explicitly configured otherwise.
 
 ## Frontend
 

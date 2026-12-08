@@ -1,23 +1,37 @@
+import base64
 import hashlib
 import logging
 import os
 from dataclasses import dataclass
-from functools import lru_cache
+from typing import Literal
 from urllib.parse import urlsplit
 from uuid import UUID
 
-import jwt
 from fastapi import Depends, HTTPException, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from jwt import PyJWKClient
-from jwt.exceptions import (
-    InvalidTokenError,
-    PyJWKClientConnectionError,
-    PyJWKClientError,
-)
+from pydantic import BaseModel
 
 logger = logging.getLogger(__name__)
 bearer = HTTPBearer(auto_error=False)
+
+_CLAIM_NAMES = {
+    "tid": "tid",
+    "http://schemas.microsoft.com/identity/claims/tenantid": "tid",
+    "oid": "oid",
+    "http://schemas.microsoft.com/identity/claims/objectidentifier": "oid",
+    "scp": "scp",
+    "http://schemas.microsoft.com/identity/claims/scope": "scp",
+}
+
+
+class _Claim(BaseModel):
+    typ: str
+    val: str
+
+
+class _Principal(BaseModel):
+    auth_typ: Literal["aad"]
+    claims: list[_Claim]
 
 
 @dataclass(frozen=True)
@@ -30,77 +44,41 @@ class User:
         return hashlib.sha256(f"{self.tenant_id}:{self.object_id}".encode()).hexdigest()
 
 
-class TokenVerifier:
-    def __init__(
-        self,
-        tenant_id: str,
-        audience: str,
-        authority_host: str = "https://login.microsoftonline.com",
-    ):
-        self.tenant_id = str(UUID(tenant_id))
-        self.audience = str(UUID(audience))
-        authority_host = authority_host.rstrip("/")
-        if authority_host not in {
-            "https://login.microsoftonline.com",
-            "https://login.microsoftonline.us",
-        }:
-            raise ValueError("ENTRA_AUTHORITY_HOST must be a supported Entra HTTPS authority.")
-        self.issuer = f"{authority_host}/{self.tenant_id}/v2.0"
-        self.keys = PyJWKClient(
-            f"{authority_host}/{self.tenant_id}/discovery/v2.0/keys",
-            timeout=10,
+def _easy_auth_user(request: Request) -> User:
+    encoded = request.headers.get("x-ms-client-principal")
+    if not encoded:
+        raise HTTPException(
+            401, "Sign-in is required.", headers={"WWW-Authenticate": "Bearer"}
         )
-
-    def verify(self, token: str) -> User:
-        try:
-            key = self.keys.get_signing_key_from_jwt(token)
-            claims = jwt.decode(
-                token,
-                key.key,
-                algorithms=["RS256"],
-                audience=self.audience,
-                issuer=self.issuer,
-                options={"require": ["exp", "iat", "nbf", "iss", "aud", "tid", "oid"]},
-                leeway=30,
-            )
-        except PyJWKClientConnectionError:
-            logger.warning("Entra signing keys are unavailable.")
-            raise HTTPException(503, "Sign-in verification is temporarily unavailable.") from None
-        except (InvalidTokenError, PyJWKClientError):
-            raise HTTPException(
-                401, "Invalid or expired access token.", headers={"WWW-Authenticate": "Bearer"}
-            ) from None
-
-        if claims["tid"] != self.tenant_id or claims.get("ver") != "2.0":
-            raise HTTPException(401, "An access token from the configured tenant is required.")
-        if "access_as_user" not in claims.get("scp", "").split():
-            raise HTTPException(403, "The access_as_user delegated permission is required.")
-        try:
-            object_id = str(UUID(claims["oid"]))
-        except (ValueError, TypeError, AttributeError):
-            raise HTTPException(401, "The access token has no valid user identity.") from None
-        return User(self.tenant_id, object_id)
-
-
-@lru_cache
-def get_token_verifier() -> TokenVerifier:
-    tenant = os.environ.get("ENTRA_TENANT_ID", "")
-    audience = os.environ.get("ENTRA_API_CLIENT_ID", "")
-    authority_host = os.environ.get("ENTRA_AUTHORITY_HOST", "https://login.microsoftonline.com")
+    # Only App Service's authentication proxy may supply this unsigned header.
+    if not os.environ.get("WEBSITE_SITE_NAME"):
+        logger.error("Easy Auth identity headers require Azure App Service hosting.")
+        raise HTTPException(503, "Backend Easy Auth hosting is not configured.")
     try:
-        return TokenVerifier(tenant, audience, authority_host)
-    except ValueError:
-        logger.error(
-            "ENTRA_TENANT_ID and ENTRA_API_CLIENT_ID must be UUIDs, and "
-            "ENTRA_AUTHORITY_HOST must be https://login.microsoftonline.com or "
-            "https://login.microsoftonline.us."
+        principal = _Principal.model_validate_json(base64.b64decode(encoded, validate=True))
+        claims: dict[str, str] = {}
+        for claim in principal.claims:
+            name = _CLAIM_NAMES.get(claim.typ)
+            if name is not None:
+                if name in claims:
+                    raise ValueError("Ambiguous Easy Auth claim.")
+                claims[name] = claim.val
+        user = User(str(UUID(claims["tid"])), str(UUID(claims["oid"])))
+    except (ValueError, KeyError):
+        raise HTTPException(
+            401, "Easy Auth did not supply a valid Microsoft user identity.",
+            headers={"WWW-Authenticate": "Bearer"},
+        ) from None
+    if "access_as_user" not in claims.get("scp", "").split():
+        raise HTTPException(
+            403, "The access_as_user delegated permission is required."
         )
-        raise HTTPException(503, "Backend sign-in settings are not configured.") from None
+    return user
 
 
 def current_user(
     request: Request,
-    credentials: HTTPAuthorizationCredentials | None = Depends(bearer),
+    _credentials: HTTPAuthorizationCredentials | None = Depends(bearer),
 ) -> User:
     bypass = os.environ.get("DEV_AUTH_BYPASS", "false").lower()
     if bypass not in {"true", "false"}:
@@ -123,8 +101,4 @@ def current_user(
             raise HTTPException(403, "Development authentication bypass is local-only.")
         logger.warning("Authentication bypass active: using the shared local development user.")
         return User("local-development", "shared-user")
-    if credentials is None:
-        raise HTTPException(
-            401, "Sign-in is required.", headers={"WWW-Authenticate": "Bearer"}
-        )
-    return get_token_verifier().verify(credentials.credentials)
+    return _easy_auth_user(request)
