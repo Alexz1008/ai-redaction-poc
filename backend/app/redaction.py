@@ -11,7 +11,7 @@ from uuid import UUID, uuid4
 
 import httpx
 from azure.core.exceptions import HttpResponseError, ResourceNotFoundError
-from azure.identity import DefaultAzureCredential, get_bearer_token_provider
+from azure.identity import AzureAuthorityHosts, DefaultAzureCredential, get_bearer_token_provider
 from azure.storage.blob import (
     BlobSasPermissions,
     BlobLeaseClient,
@@ -49,7 +49,7 @@ class Settings:
 
     @property
     def storage_url(self) -> str:
-        return f"https://{self.account_name}.blob.core.windows.net"
+        return f"https://{self.account_name}.blob.core.usgovcloudapi.net"
 
     @classmethod
     def from_env(cls, *, require_language: bool = True) -> "Settings":
@@ -561,7 +561,7 @@ def get_redaction_service(background_tasks: BackgroundTasks) -> Iterator[Redacti
 def get_language_redaction_service() -> Iterator[RedactionService]:
     settings = Settings.from_env()
     with (
-        DefaultAzureCredential() as credential,
+        DefaultAzureCredential(authority=AzureAuthorityHosts.AZURE_GOVERNMENT) as credential,
         BlobServiceClient(
             settings.storage_url, credential=settings.account_key or credential,
             logging_enable=False,
@@ -579,7 +579,7 @@ class LanguageAuth(httpx.Auth):
     def __init__(self, settings: Settings, credential: DefaultAzureCredential):
         self.key = settings.language_key
         self.token = get_bearer_token_provider(
-            credential, "https://cognitiveservices.azure.com/.default"
+            credential, "https://cognitiveservices.azure.us/.default"
         )
 
     def auth_flow(self, request: httpx.Request):

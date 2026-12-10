@@ -17,6 +17,7 @@ from app.auth import User, current_user
 from app.main import app
 from app.redaction import (
     MAX_PDF_BYTES,
+    LanguageAuth,
     Record,
     RedactionService,
     Settings,
@@ -209,10 +210,10 @@ def test_upload_redact_store_and_download(workflow):
     chunk_id = document["id"]
     assert document["target"]["kind"] == "AzureContainerFolder"
     assert document["target"]["location"].startswith(
-        f"https://testaccount.blob.core.windows.net/redacted/{prefix}/chunks/{chunk_id}?"
+        f"https://testaccount.blob.core.usgovcloudapi.net/redacted/{prefix}/chunks/{chunk_id}?"
     )
     assert document["source"]["location"].startswith(
-        f"https://testaccount.blob.core.windows.net/originals/{prefix}/chunks/{chunk_id}.pdf?"
+        f"https://testaccount.blob.core.usgovcloudapi.net/originals/{prefix}/chunks/{chunk_id}.pdf?"
     )
     parameters = payload["tasks"][0]["parameters"]
     assert parameters["loggingOptOut"] is True
@@ -328,8 +329,9 @@ def test_document_level_failure_is_not_reported_as_success(workflow):
 
 @pytest.mark.parametrize("location", [
     "https://other.example/private/redacted.pdf?secret",
-    "https://testaccount.blob.core.windows.net/redacted/another-user/redacted.pdf",
-    "https://testaccount.blob.core.windows.net/redacted/../originals/document.pdf",
+    "https://testaccount.blob.core.usgovcloudapi.net/redacted/another-user/redacted.pdf",
+    "https://testaccount.blob.core.usgovcloudapi.net/redacted/../originals/document.pdf",
+    "https://testaccount.blob.core.windows.net/redacted/document.pdf",
 ])
 def test_untrusted_output_locations_are_never_downloaded(workflow, location):
     document_id = submit(workflow)
@@ -549,3 +551,34 @@ def test_upload_returns_persisted_id_before_azure_submission(workflow):
     document_id = UUID(response.json()["id"])
     assert workflow.service._load(USER, document_id).chunks[0].language_job_id is None
     assert not workflow.state["requests"]
+
+
+@pytest.mark.parametrize("use_key", [False, True])
+def test_language_auth_uses_government_audience_or_key(workflow, use_key):
+    settings = replace(
+        workflow.service.settings, language_key="synthetic-key" if use_key else "",
+    )
+    credential = Mock()
+    credential.get_token.return_value = SimpleNamespace(
+        token="synthetic-token", expires_on=4_000_000_000,
+    )
+    requests = []
+
+    def handle(request):
+        requests.append(request)
+        return httpx.Response(200)
+
+    with httpx.Client(
+        auth=LanguageAuth(settings, credential), transport=httpx.MockTransport(handle),
+    ) as client:
+        client.get("https://example.cognitiveservices.azure.us/language/test")
+
+    if use_key:
+        credential.get_token.assert_not_called()
+        assert requests[0].headers["Ocp-Apim-Subscription-Key"] == "synthetic-key"
+        assert "Authorization" not in requests[0].headers
+    else:
+        assert credential.get_token.call_args.args == (
+            "https://cognitiveservices.azure.us/.default",
+        )
+        assert requests[0].headers["Authorization"] == "Bearer synthetic-token"

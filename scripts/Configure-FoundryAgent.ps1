@@ -3,7 +3,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)]
-    [ValidatePattern('^https://[^/]+\.services\.ai\.azure\.com/api/projects/[^/?#]+/?$')]
+    [ValidatePattern('^https://[^/]+\.services\.ai\.azure\.us/api/projects/[^/?#]+/?$')]
     [string]$ProjectEndpoint,
 
     [Parameter(Mandatory)]
@@ -18,7 +18,7 @@ $endpoint = $ProjectEndpoint.TrimEnd('/')
 $agentPath = [Uri]::EscapeDataString($AgentName)
 $apiVersion = '2025-11-15-preview'
 $versionsUrl = "$endpoint/agents/$agentPath/versions"
-$resource = 'https://ai.azure.com'
+$resource = 'https://ai.azure.us'
 
 $result = & az rest --method GET --url $versionsUrl `
     --url-parameters "api-version=$apiVersion" 'limit=1' 'order=desc' `

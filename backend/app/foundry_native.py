@@ -8,7 +8,7 @@ from typing import Any
 from urllib.parse import quote
 
 import httpx
-from azure.identity import DefaultAzureCredential
+from azure.identity import AzureAuthorityHosts, DefaultAzureCredential
 
 from foundry_poc import AGENT_API, FoundryPoc, PocError, validate_project_endpoint
 
@@ -152,7 +152,10 @@ def main() -> None:
         endpoint = validate_project_endpoint(args.project_endpoint)
     except PocError as error:
         parser.error(str(error))
-    with DefaultAzureCredential() as credential, httpx.Client(timeout=60) as client:
+    with (
+        DefaultAzureCredential(authority=AzureAuthorityHosts.AZURE_GOVERNMENT) as credential,
+        httpx.Client(timeout=60) as client,
+    ):
         runner = FoundryPoc(client, credential, endpoint, Path("."))
         version, changed = configure_existing_agent(
             runner, args.agent, replace_tools=args.replace_tools,

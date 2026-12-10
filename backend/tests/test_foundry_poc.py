@@ -8,7 +8,9 @@ import pytest
 from pypdf import PdfWriter
 from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 
-from foundry_poc import FoundryPoc, PocError, decode_mcp, file_citations, validate_pdf
+from foundry_poc import (
+    FoundryPoc, PocError, decode_mcp, file_citations, validate_pdf, validate_project_endpoint,
+)
 
 
 @pytest.fixture
@@ -92,7 +94,7 @@ def test_direct_container_binding_precedes_model_invocation(
         pytest.fail(f"Unexpected request: {request.method} {path}")
 
     with httpx.Client(transport=httpx.MockTransport(handle)) as client:
-        poc = FoundryPoc(client, credential, "https://example.services.ai.azure.com/api/projects/test",
+        poc = FoundryPoc(client, credential, "https://example.services.ai.azure.us/api/projects/test",
                          tmp_path)
         poc.invoke = Mock(return_value={"status": "completed", "output": []})
         if generated_output:
@@ -112,7 +114,7 @@ def test_binding_hash_mismatch_never_invokes_model(tmp_path, credential):
     source = tmp_path / "input.pdf"
     source.write_bytes(pdf("synthetic original"))
     with httpx.Client() as client:
-        poc = FoundryPoc(client, credential, "https://example.services.ai.azure.com/api/projects/test",
+        poc = FoundryPoc(client, credential, "https://example.services.ai.azure.us/api/projects/test",
                          tmp_path)
         poc.request = Mock(side_effect=[
             httpx.Response(200, json={"data": [{
@@ -162,7 +164,7 @@ def test_container_download_discovery_excludes_original_and_follows_pagination(
     tmp_path, credential,
 ):
     with httpx.Client() as client:
-        poc = FoundryPoc(client, credential, "https://example.services.ai.azure.com/api/projects/test",
+        poc = FoundryPoc(client, credential, "https://example.services.ai.azure.us/api/projects/test",
                          tmp_path)
         poc.containers.add("cntr_job")
         poc.request = Mock(side_effect=[
@@ -187,7 +189,7 @@ def test_cleanup_attempts_remaining_resources_after_a_failure(tmp_path, credenti
         return httpx.Response(500 if "/responses/" in request.url.path else 204)
 
     with httpx.Client(transport=httpx.MockTransport(handle)) as client:
-        poc = FoundryPoc(client, credential, "https://example.services.ai.azure.com/api/projects/test",
+        poc = FoundryPoc(client, credential, "https://example.services.ai.azure.us/api/projects/test",
                          tmp_path)
         poc.response_ids.add("response_job")
         poc.agent = "job-agent"
@@ -197,3 +199,50 @@ def test_cleanup_attempts_remaining_resources_after_a_failure(tmp_path, credenti
     assert len(errors) == 1
     assert len(paths) == 4
     assert any(path.endswith("/containers/cntr_job") for path in paths)
+
+
+def test_government_project_endpoint_is_accepted():
+    endpoint = "https://example.services.ai.azure.us/api/projects/test"
+    assert validate_project_endpoint(f" {endpoint}/ ") == endpoint
+
+
+@pytest.mark.parametrize("endpoint", [
+    "https://example.services.ai.azure.com/api/projects/test",
+    "https://example.services.ai.azure.us.attacker.example/api/projects/test",
+    "https://user@example.services.ai.azure.us/api/projects/test",
+    "http://example.services.ai.azure.us/api/projects/test",
+    "https://example.services.ai.azure.us/api/projects/test?redirect=other",
+])
+def test_non_government_or_unsafe_project_endpoint_is_rejected(endpoint):
+    with pytest.raises(PocError, match="Azure Government"):
+        validate_project_endpoint(endpoint)
+
+
+def test_government_audience_for_requests_invocation_and_cleanup(tmp_path, credential):
+    requests = []
+
+    def handle(request):
+        requests.append(request)
+        if request.url.path.endswith("/responses") and request.method == "POST":
+            return httpx.Response(200, text="data: " + json.dumps({
+                "type": "response.completed",
+                "response": {"id": "response_job", "status": "completed", "output": []},
+            }) + "\n\n")
+        return httpx.Response(200, json={})
+
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        poc = FoundryPoc(
+            client, credential, "https://example.services.ai.azure.us/api/projects/test",
+            tmp_path,
+        )
+        poc.request("GET", f"{poc.project}/agents")
+        poc.invoke("test-agent")
+        assert poc.cleanup() == []
+    assert len(requests) == 3
+    assert all(r.url.host == "example.services.ai.azure.us" for r in requests)
+    assert all(r.headers["Authorization"] == "Bearer synthetic-token" for r in requests)
+    assert credential.get_token.call_count == 3
+    assert all(
+        call.args == ("https://ai.azure.us/.default",)
+        for call in credential.get_token.call_args_list
+    )

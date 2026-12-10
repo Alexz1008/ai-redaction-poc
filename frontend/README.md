@@ -11,6 +11,9 @@ and runtime API configuration.
 Set `apiBaseUrl` in `public/config.json` to `https://<backend-host>/api` for a
 separate deployment, or `/api` when a proxy routes that path to the backend.
 This configuration is public and must never contain secrets.
+The checked-in URL is an Azure Government placeholder
+(`https://your-backend-app.azurewebsites.us/api`); replace it with the actual
+Government backend URL before deployment.
 
 Sign-in uses **frontend App Service Easy Auth**, not MSAL. Configure a **Web**
 registration with `https://<frontend-host>/.auth/login/aad/callback`, a server-side

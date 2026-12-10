@@ -12,7 +12,7 @@ from uuid import UUID, uuid4
 
 import httpx
 from azure.core.exceptions import AzureError, HttpResponseError, ResourceNotFoundError
-from azure.identity import DefaultAzureCredential
+from azure.identity import AzureAuthorityHosts, DefaultAzureCredential
 from azure.storage.blob import BlobLeaseClient, BlobServiceClient, ContentSettings
 from fastapi import BackgroundTasks, HTTPException
 from pydantic import BaseModel, Field, ValidationError
@@ -253,7 +253,7 @@ def get_foundry_service(
 ) -> Generator[FoundryRedactionService, None, None]:
     settings = FoundrySettings.from_env()
     with (
-        DefaultAzureCredential() as credential,
+        DefaultAzureCredential(authority=AzureAuthorityHosts.AZURE_GOVERNMENT) as credential,
         BlobServiceClient(
             settings.storage.storage_url,
             credential=settings.storage.account_key or credential,

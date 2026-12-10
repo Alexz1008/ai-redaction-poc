@@ -12,6 +12,25 @@ No Azure infrastructure provisioning or deployment automation is included. A
 one-time setup command configures the customer's existing Foundry prompt agent. Per-job files,
 execution containers and response records are temporary.
 
+This POC targets **Microsoft 365 GCC High and Azure Government**, not standard GCC.
+Azure service endpoints and token audiences are Government-only. URLs containing
+`your-backend-app`, `your-foundry-resource`, `your-project`, or
+`your-language-resource` are placeholders: replace them with the actual provisioned
+Government resources; changing a commercial hostname's suffix does not migrate it.
+
+Before local CLI authentication or running the setup commands:
+
+```powershell
+az cloud set --name AzureUSGovernment
+az login --tenant "<government-tenant-id>"
+```
+
+The backend and native setup use the Azure Government authority explicitly.
+Managed identity uses its hosting cloud; Azure CLI credentials use the selected
+CLI cloud. Configure both App Services' Easy Auth issuer as
+`https://login.microsoftonline.us/<tenant-id>/v2.0` and register their actual
+Government callback URLs.
+
 ## Workflow
 
 1. The user signs in with Microsoft Entra and uploads a PDF (English, up to 10 MB).
@@ -66,7 +85,7 @@ From `backend`, configure the agent the customer already deployed:
 
 ```powershell
 & .\.venv\Scripts\python.exe -m app.foundry_native `
-  --project-endpoint "https://alexz1008-foundry-hrs1.services.ai.azure.com/api/projects/proj-default" `
+  --project-endpoint "https://your-foundry-resource.services.ai.azure.us/api/projects/your-project" `
   --agent sac-redaction
 ```
 
@@ -93,7 +112,7 @@ Select the customer's subscription and run it from the upload directory:
 ```powershell
 az account set --subscription "<customer-subscription-id>"
 .\Configure-FoundryAgent.ps1 `
-  -ProjectEndpoint "https://<resource>.services.ai.azure.com/api/projects/<project>" `
+  -ProjectEndpoint "https://<resource>.services.ai.azure.us/api/projects/<project>" `
   -AgentName "<customer-existing-agent-name>"
 ```
 
@@ -165,7 +184,7 @@ backend uses `DefaultAzureCredential` (managed identity in Azure, CLI locally).
 
 ```powershell
 & .\backend\.venv\Scripts\python.exe backend\foundry_poc.py `
-  --project-endpoint "https://alexz1008-foundry-hrs1.services.ai.azure.com/api/projects/proj-default" `
+  --project-endpoint "https://your-foundry-resource.services.ai.azure.us/api/projects/your-project" `
   --agent sac-redaction `
   --input "examples\Chronos - For Microsoft.pdf" `
   --output-dir "examples\Foundry-POC"
@@ -219,10 +238,10 @@ Set these in the backend App Service's **Settings > Environment variables / App 
 | Setting | Value |
 | --- | --- |
 | `REDACTION_PROVIDER` | `foundry` (default), or `language` for explicit rollback |
-| `AZURE_FOUNDRY_PROJECT_ENDPOINT` | Foundry project HTTPS endpoint ending in `/api/projects/<project>` |
+| `AZURE_FOUNDRY_PROJECT_ENDPOINT` | Government Foundry project: `https://<resource>.services.ai.azure.us/api/projects/<project>` |
 | `AZURE_FOUNDRY_AGENT_NAME` | Customer's existing agent name; defaults to `sac-redaction` |
 | `AZURE_FOUNDRY_EXECUTION_MODE` | `native` (default); `toolbox` restores the previous POC workflow |
-| `AZURE_LANGUAGE_ENDPOINT` | Rollback only: Language resource HTTPS endpoint, without an API path |
+| `AZURE_LANGUAGE_ENDPOINT` | Rollback only: `https://<resource>.cognitiveservices.azure.us`, without an API path |
 | `AZURE_LANGUAGE_KEY` | Rollback only: optional Language resource key |
 | `AZURE_STORAGE_ACCOUNT_NAME` | Storage account name |
 | `AZURE_STORAGE_ACCOUNT_KEY` | Optional storage access key; leave empty for managed identity |
@@ -276,7 +295,7 @@ checks. These authorization checks remain application responsibilities.
    App Service Authentication, not a browser SPA registration. Under
    **Authentication**, add a **Web** redirect URI:
    `https://<frontend-host>/.auth/login/aad/callback`. Use the actual frontend
-   hostname, including `.azurewebsites.us` or any generated suffix when applicable.
+   Government hostname, including `.azurewebsites.us` or any generated suffix when applicable.
    The frontend root is no longer the OAuth callback.
 3. In the frontend registration's **API permissions**, add the API's delegated
    `access_as_user` permission and grant the consent required by your tenant.
@@ -285,8 +304,7 @@ checks. These authorization checks remain application responsibilities.
    its client secret in App Service (or a supported server-side client assertion);
    never put a credential in the ZIP or browser configuration. Configure the
    tenant-specific v2 issuer:
-   - Commercial Entra: `https://login.microsoftonline.com/<tenant-id>/v2.0`
-   - Azure Government Entra: `https://login.microsoftonline.us/<tenant-id>/v2.0`
+   - GCC High / Azure Government Entra: `https://login.microsoftonline.us/<tenant-id>/v2.0`
 
    Select the authority for the **identity tenant**, not just the hosting region.
    Require HTTPS and enable the **token store**. You can require authentication
@@ -344,7 +362,7 @@ checks. These authorization checks remain application responsibilities.
 
 ```json
 {
-  "apiBaseUrl": "https://<backend-host>/api"
+  "apiBaseUrl": "https://your-backend-app.azurewebsites.us/api"
 }
 ```
 
@@ -374,6 +392,20 @@ identity header is trusted. Other users receive 404 even if they know a document
 proxied through the authenticated API; there is no original-file download endpoint.
 Entra authority selection does not reconfigure Azure Storage, Foundry, or Language
 endpoints/credentials for a different cloud.
+
+The backend uses `blob.core.usgovcloudapi.net` for storage,
+`https://ai.azure.us/.default` for Foundry tokens, and
+`https://cognitiveservices.azure.us/.default` for Language tokens.
+Verify that the Government region supports the exact APIs and features used,
+including the Language document-PII rollback API, before enabling that provider.
+
+For external SharePoint sync workflows, GCC High helpers must use
+`https://login.microsoftonline.us/<tenant-id>` as their authority,
+`https://graph.microsoft.us` as the Graph root,
+`https://graph.microsoft.us/.default` as the Graph scope, and the tenant's actual
+SharePoint site URL (normally under `.sharepoint.us`). The helper scripts referenced
+by the supplied workflow are not part of this repository and must be updated
+separately.
 
 For static frontend hosting on a Linux Node.js App Service, deploy the contents of
 `frontend/dist/frontend/browser` with `index.html` at the archive root and use:

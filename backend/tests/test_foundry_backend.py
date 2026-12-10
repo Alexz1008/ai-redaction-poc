@@ -34,7 +34,7 @@ def backend(workflow, monkeypatch, request):
     credential.get_token.return_value.token = "synthetic-token"
     settings = foundry.FoundrySettings(
         workflow.service.settings,
-        "https://example.services.ai.azure.com/api/projects/test",
+        "https://example.services.ai.azure.us/api/projects/test",
         "sac-redaction",
         mode,
     )
@@ -294,7 +294,7 @@ def test_language_setting_selects_retained_implementation(backend, monkeypatch):
 def test_foundry_settings_do_not_require_language_or_paired_keys(monkeypatch):
     monkeypatch.setenv(
         "AZURE_FOUNDRY_PROJECT_ENDPOINT",
-        "https://example.services.ai.azure.com/api/projects/test",
+        "https://example.services.ai.azure.us/api/projects/test",
     )
     monkeypatch.setenv("AZURE_STORAGE_ACCOUNT_NAME", "testaccount")
     monkeypatch.setenv("AZURE_STORAGE_ACCOUNT_KEY", "synthetic-storage-key")
@@ -346,7 +346,7 @@ def test_setup_versions_existing_agent_without_copying_or_changing_its_prompt():
             "required": False, "schema": {"type": "string"},
         }},
     }
-    runner = Mock(project="https://example.services.ai.azure.com/api/projects/test")
+    runner = Mock(project="https://example.services.ai.azure.us/api/projects/test")
     runner.request.side_effect = [
         httpx.Response(200, json={"data": [{"version": "3", "definition": original}]}),
         httpx.Response(200, json={"version": "4"}),
@@ -370,7 +370,7 @@ def test_existing_agent_setup_is_idempotent():
     definition = native_definition({
         "kind": "prompt", "model": "customer-model", "instructions": "Customer rules.",
     })
-    runner = Mock(project="https://example.services.ai.azure.com/api/projects/test")
+    runner = Mock(project="https://example.services.ai.azure.us/api/projects/test")
     runner.request.return_value = httpx.Response(
         200, json={"data": [{"version": "4", "definition": definition}]},
     )

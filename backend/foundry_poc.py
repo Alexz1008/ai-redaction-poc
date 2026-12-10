@@ -35,11 +35,14 @@ def validate_project_endpoint(endpoint: str) -> str:
         raise PocError("Invalid Azure Foundry project endpoint.") from None
     if (
         url.scheme != "https" or not url.hostname
-        or not url.hostname.endswith(".services.ai.azure.com")
+        or not url.hostname.endswith(".services.ai.azure.us")
         or not re.fullmatch(r"/api/projects/[^/]+", url.path)
         or url.query or url.fragment or url.netloc != url.hostname
     ):
-        raise PocError("Use an HTTPS Azure Foundry project endpoint without a query string.")
+        raise PocError(
+            "Use an HTTPS Azure Government Foundry project endpoint "
+            "under .services.ai.azure.us without a query string."
+        )
     return endpoint
 
 
@@ -122,7 +125,7 @@ class FoundryPoc:
     def request(self, method: str, url: str, **kwargs: Any) -> httpx.Response:
         headers = dict(kwargs.pop("headers", {}))
         headers["Authorization"] = (
-            "Bearer " + self.credential.get_token("https://ai.azure.com/.default").token
+            "Bearer " + self.credential.get_token("https://ai.azure.us/.default").token
         )
         response = self.client.request(method, url, headers=headers, **kwargs)
         if not response.is_success:
@@ -347,7 +350,7 @@ class FoundryPoc:
     ) -> dict[str, Any]:
         headers = {
             "Authorization": "Bearer "
-            + self.credential.get_token("https://ai.azure.com/.default").token,
+            + self.credential.get_token("https://ai.azure.us/.default").token,
         }
         payload = {
             "agent_reference": {"type": "agent_reference", "name": agent_name},
@@ -419,7 +422,7 @@ class FoundryPoc:
             try:
                 response = self.client.delete(url, headers={
                     "Authorization": "Bearer "
-                    + self.credential.get_token("https://ai.azure.com/.default").token,
+                    + self.credential.get_token("https://ai.azure.us/.default").token,
                 })
                 if response.status_code not in {200, 202, 204, 404, 410}:
                     failures.append(f"{urlsplit(url).path}: HTTP {response.status_code}")
