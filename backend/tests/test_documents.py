@@ -558,7 +558,7 @@ def test_language_auth_uses_government_audience_or_key(workflow, use_key):
     settings = replace(
         workflow.service.settings, language_key="synthetic-key" if use_key else "",
     )
-    credential = Mock()
+    credential = Mock(spec=["get_token"])
     credential.get_token.return_value = SimpleNamespace(
         token="synthetic-token", expires_on=4_000_000_000,
     )
